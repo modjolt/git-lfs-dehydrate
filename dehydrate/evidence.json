@@ -1,0 +1,16 @@
+{
+  "note": "Selected by the author for this page. A selection is not an approval: publishing needs the person's own approval of the exact plan, in their own terminal.",
+  "approved": [
+    {
+      "file": "evidence/dehydrate.png",
+      "alt": "A terminal: assets and .git/lfs take 172M each; git lfs dehydrate --drop-objects 'assets/**' dehydrates 3 files and removes 3 local objects; then assets takes 12K and .git/lfs 0B, git status shows onl",
+      "approved": true,
+      "size": 104489,
+      "sha256": "0268178523ea240f349e3b03666003ab185b305733df1d7e6fb6f79fc3c52751",
+      "record": {
+        "content": "6aa4495576e533ab7e4c0dcc013623e4a9a9fdcc483729b94233a34769db9bdf",
+        "date": "2026-12-18"
+      }
+    }
+  ]
+}

@@ -1,0 +1,482 @@
+diff --git a/commands/command_dehydrate.go b/commands/command_dehydrate.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bdf5e5944b84c1e79a85772007ded57df4b113b
+--- /dev/null
++++ b/commands/command_dehydrate.go
+@@ -0,0 +1,270 @@
++package commands
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++
++	"github.com/git-lfs/git-lfs/v3/errors"
++	"github.com/git-lfs/git-lfs/v3/filepathfilter"
++	"github.com/git-lfs/git-lfs/v3/git"
++	"github.com/git-lfs/git-lfs/v3/lfs"
++	"github.com/git-lfs/git-lfs/v3/subprocess"
++	"github.com/git-lfs/git-lfs/v3/tools/humanize"
++	"github.com/git-lfs/git-lfs/v3/tr"
++	"github.com/spf13/cobra"
++)
++
++var (
++	dehydrateDropObjects bool
++	dehydrateDryRun      bool
++)
++
++// dehydrateCommand replaces the checked-out contents of Git LFS files with
++// their pointer files, the opposite of "git lfs checkout". Only files whose
++// contents match the object in HEAD are replaced, so local changes are never
++// lost. With --drop-objects it also removes the local copies of those objects,
++// but only when HEAD is on the prune remote and the objects are not needed by
++// unpushed commits or stashes.
++func dehydrateCommand(cmd *cobra.Command, args []string) {
++	setupWorkingCopy()
++
++	ref, err := git.CurrentRef()
++	if err != nil {
++		Panic(err, tr.Tr.Get("Could not dehydrate"))
++	}
++
++	pathPatterns := rootedPathPatterns(args)
++	if err := os.Chdir(cfg.LocalWorkingDir()); err != nil {
++		ExitWithError(errors.Wrap(err, tr.Tr.Get("Could not change to the working tree")))
++	}
++
++	remote := lfs.NewFetchPruneConfig(cfg.Git).PruneRemoteName
++	if dehydrateDropObjects {
++		onRemote, err := dehydrateHeadOnRemote(remote)
++		if err != nil {
++			ExitWithError(err)
++		}
++		if !onRemote {
++			Exit(tr.Tr.Get("Not dehydrating: HEAD is not on the remote %q yet, so --drop-objects could delete the only copy of an object. Push first, or run without --drop-objects.", remote))
++		}
++	}
++
++	var pointers []*lfs.WrappedPointer
++	scanner := lfs.NewGitScanner(cfg, func(p *lfs.WrappedPointer, err error) {
++		if err != nil {
++			LoggedError(err, tr.Tr.Get("Scanner error: %s", err))
++			return
++		}
++		pointers = append(pointers, p)
++	})
++	scanner.Filter = filepathfilter.New(pathPatterns, nil, filepathfilter.GitIgnore, cfg.Git)
++	if err := scanner.ScanLFSFiles(ref.Sha, nil); err != nil {
++		ExitWithError(err)
++	}
++
++	indexer := &gitIndexer{}
++	var dehydrated []*lfs.WrappedPointer
++	var freed int64
++	var modified int
++	for _, p := range pointers {
++		state, err := dehydrateFileState(p)
++		if err != nil {
++			LoggedError(err, tr.Tr.Get("Could not read %q: %s", p.Name, err))
++			continue
++		}
++		switch state {
++		case dehydrateModified:
++			Print(tr.Tr.Get("Skipping %q: it has local changes", p.Name))
++			modified++
++			continue
++		case dehydrateMissing, dehydrateIsPointer:
++			if dehydrateDropObjects {
++				dehydrated = append(dehydrated, p)
++			}
++			continue
++		}
++
++		if dehydrateDryRun {
++			Print(tr.Tr.Get("Would dehydrate %q (%s)", p.Name, humanize.FormatBytes(uint64(p.Size))))
++		} else {
++			if err := dehydrateWritePointer(p); err != nil {
++				LoggedError(err, tr.Tr.Get("Could not dehydrate %q: %s", p.Name, err))
++				continue
++			}
++			if err := indexer.Add(p.Name); err != nil {
++				Panic(err, tr.Tr.Get("Could not update the index"))
++			}
++		}
++		dehydrated = append(dehydrated, p)
++		freed += p.Size
++	}
++	if err := indexer.Close(); err != nil {
++		LoggedError(err, "%s\n%s", tr.Tr.Get("Error updating the Git index:"), indexer.Output())
++	}
++
++	verb := tr.Tr.Get("Dehydrated")
++	if dehydrateDryRun {
++		verb = tr.Tr.Get("Would dehydrate")
++	}
++	Print(tr.Tr.Get("%s %d files in the working tree (%s)", verb, len(dehydrated), humanize.FormatBytes(uint64(freed))))
++	if modified > 0 {
++		Print(tr.Tr.Get("Skipped %d files with local changes", modified))
++	}
++
++	if dehydrateDropObjects {
++		dehydrateDropLocalObjects(dehydrated, remote)
++	}
++}
++
++type dehydrateState int
++
++const (
++	dehydrateClean dehydrateState = iota
++	dehydrateModified
++	dehydrateMissing
++	dehydrateIsPointer
++)
++
++// dehydrateFileState reports whether the working tree file for p holds exactly
++// the contents of p's object, its pointer, something else, or nothing.
++func dehydrateFileState(p *lfs.WrappedPointer) (dehydrateState, error) {
++	info, err := os.Lstat(p.Name)
++	if os.IsNotExist(err) {
++		return dehydrateMissing, nil
++	} else if err != nil {
++		return dehydrateModified, err
++	}
++	if !info.Mode().IsRegular() {
++		return dehydrateModified, nil
++	}
++
++	if fp, err := lfs.DecodePointerFromFile(p.Name); err == nil {
++		if fp.Oid == p.Oid {
++			return dehydrateIsPointer, nil
++		}
++		return dehydrateModified, nil
++	}
++
++	if info.Size() != p.Size {
++		return dehydrateModified, nil
++	}
++	f, err := os.Open(p.Name)
++	if err != nil {
++		return dehydrateModified, err
++	}
++	defer f.Close()
++	h := sha256.New()
++	if _, err := io.Copy(h, f); err != nil {
++		return dehydrateModified, err
++	}
++	if hex.EncodeToString(h.Sum(nil)) != p.Oid {
++		return dehydrateModified, nil
++	}
++	return dehydrateClean, nil
++}
++
++// dehydrateWritePointer replaces the file for p with its pointer, keeping its
++// permissions. The new contents are written to a temporary file first, so the
++// file is never left half written.
++func dehydrateWritePointer(p *lfs.WrappedPointer) error {
++	info, err := os.Lstat(p.Name)
++	if err != nil {
++		return err
++	}
++	tmp, err := os.CreateTemp(filepath.Dir(p.Name), ".lfs-dehydrate-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(tmp.Name())
++	if _, err := p.Pointer.Encode(tmp); err != nil {
++		tmp.Close()
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		return err
++	}
++	if err := os.Chmod(tmp.Name(), info.Mode().Perm()); err != nil {
++		return err
++	}
++	return os.Rename(tmp.Name(), p.Name)
++}
++
++// dehydrateHeadOnRemote reports whether HEAD is contained in a
++// remote-tracking branch of remote.
++func dehydrateHeadOnRemote(remote string) (bool, error) {
++	out, err := subprocess.SimpleExec("git", "for-each-ref", "--contains", "HEAD", "--format=%(refname)", fmt.Sprintf("refs/remotes/%s/", remote))
++	if err != nil {
++		return false, errors.Wrap(err, tr.Tr.Get("Could not check whether HEAD is on the remote %q", remote))
++	}
++	return strings.TrimSpace(out) != "", nil
++}
++
++// dehydrateDropLocalObjects removes the local copies of the objects of the
++// dehydrated files, keeping any that unpushed commits or stashes refer to and
++// any that a file in the working tree still has checked out.
++func dehydrateDropLocalObjects(dehydrated []*lfs.WrappedPointer, remote string) {
++	retained := make(map[string]bool)
++	retain := func(p *lfs.WrappedPointer, err error) {
++		if err != nil {
++			ExitWithError(errors.Wrap(err, tr.Tr.Get("Not removing any local objects")))
++		}
++		retained[p.Oid] = true
++	}
++	scanner := lfs.NewGitScanner(cfg, nil)
++	if err := scanner.ScanUnpushed(remote, retain); err != nil {
++		ExitWithError(errors.Wrap(err, tr.Tr.Get("Not removing any local objects")))
++	}
++	if err := scanner.ScanStashed(retain); err != nil {
++		ExitWithError(errors.Wrap(err, tr.Tr.Get("Not removing any local objects")))
++	}
++
++	var removed, kept int
++	var size int64
++	seen := make(map[string]bool)
++	for _, p := range dehydrated {
++		if seen[p.Oid] {
++			continue
++		}
++		seen[p.Oid] = true
++		if retained[p.Oid] {
++			kept++
++			continue
++		}
++		path, err := cfg.Filesystem().ObjectPath(p.Oid)
++		if err != nil || path == os.DevNull {
++			continue
++		}
++		if _, err := os.Stat(path); err != nil {
++			continue
++		}
++		if dehydrateDryRun {
++			Print(tr.Tr.Get("Would remove the local copy of %q", p.Name))
++		} else if err := os.Remove(path); err != nil {
++			LoggedError(err, tr.Tr.Get("Could not remove %s: %s", path, err))
++			continue
++		}
++		removed++
++		size += p.Size
++	}
++
++	verb := tr.Tr.Get("Removed")
++	if dehydrateDryRun {
++		verb = tr.Tr.Get("Would remove")
++	}
++	Print(tr.Tr.Get("%s %d local objects (%s); git lfs pull downloads them again", verb, removed, humanize.FormatBytes(uint64(size))))
++	if kept > 0 {
++		Print(tr.Tr.Get("Kept %d local objects that unpushed commits or stashes still need", kept))
++	}
++}
++
++func init() {
++	RegisterCommand("dehydrate", dehydrateCommand, func(cmd *cobra.Command) {
++		cmd.Flags().BoolVar(&dehydrateDropObjects, "drop-objects", false, "Also remove the local copies of the objects")
++		cmd.Flags().BoolVarP(&dehydrateDryRun, "dry-run", "d", false, "Only show what would be done")
++	})
++}
+diff --git a/docs/man/git-lfs-dehydrate.adoc b/docs/man/git-lfs-dehydrate.adoc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0987d6e1f074e49c107e7a0898709b8052c8155
+--- /dev/null
++++ b/docs/man/git-lfs-dehydrate.adoc
+@@ -0,0 +1,71 @@
++= git-lfs-dehydrate(1)
++
++== NAME
++
++git-lfs-dehydrate - Replace Git LFS file content in the working copy with pointer files
++
++== SYNOPSIS
++
++[source,role=synopsis,subs="verbatim,quotes"]
++----
++*git lfs dehydrate* [*--drop-objects*] [*--dry-run*] [_<glob-pattern>_...]
++----
++
++== DESCRIPTION
++
++Free disk space taken by Git LFS files in the working copy. This is the
++opposite of git-lfs-checkout(1): for each Git LFS file in the current ref,
++the file's content is replaced with its small pointer file. Git still sees
++the files as unchanged, so `git status` stays clean.
++
++Only files whose content is exactly the Git LFS object in the current ref
++are replaced. Files with local changes are skipped and named in the output,
++so their changes are never lost. Files that are already pointer files, or
++are missing, are left as they are.
++
++One or more `<glob-pattern>` arguments may be provided to restrict the set
++of files that are replaced. Glob patterns are matched as per the format
++described in gitignore(5).
++
++By default the objects stay in the local Git LFS storage, so
++git-lfs-checkout(1) brings the content back without downloading anything.
++With `--drop-objects` the local copies of the objects are removed as well.
++This is only done if the current commit (`HEAD`) is on the remote that
++git-lfs-prune(1) checks (`lfs.pruneremotetocheck`, `origin` by default);
++otherwise the command stops before changing anything. Objects that
++unpushed commits or stashes refer to are always kept, following the same
++rule as git-lfs-prune(1). Like git-lfs-prune(1) without `--verify-remote`,
++it does not ask the Git LFS server whether it has the objects. Use
++git-lfs-pull(1) to download and check out removed objects again.
++
++== OPTIONS
++
++`--drop-objects`::
++  Also remove the local copies of the objects of the replaced files, as
++  described above.
++`--dry-run`::
++`-d`::
++  Only show which files would be replaced and which local copies would be
++  removed, without changing anything.
++
++== EXAMPLES
++
++* Replace every Git LFS file in the working copy with its pointer file:
+++
++....
++$ git lfs dehydrate
++....
++
++* Free all space used by the files in a directory, in the working copy and
++  in the local storage, and get them back later:
+++
++....
++$ git lfs dehydrate --drop-objects 'assets/**'
++$ git lfs pull --include='assets/**'
++....
++
++== SEE ALSO
++
++git-lfs-checkout(1), git-lfs-prune(1), git-lfs-pull(1), gitignore(5).
++
++Part of the git-lfs(1) suite.
+diff --git a/docs/man/git-lfs.adoc b/docs/man/git-lfs.adoc
+index d202f7b383ad2c2541d38548d8cd62a09edf655a..d70d71b215878335a1942d2e43b36f6ab496cc61 100644
+--- a/docs/man/git-lfs.adoc
++++ b/docs/man/git-lfs.adoc
+@@ -41,6 +41,8 @@ git-lfs-completion(1)::
+   Generate shell scripts for command-line tab-completion of Git LFS commands.
+ git-lfs-dedup(1)::
+   De-duplicate Git LFS files.
++git-lfs-dehydrate(1)::
++  Replace Git LFS file content in the working copy with pointer files.
+ git-lfs-env(1)::
+   Display the Git LFS environment.
+ git-lfs-ext(1)::
+diff --git a/t/t-dehydrate.sh b/t/t-dehydrate.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..3f7f546b5f353f92a04b3b8e724d56149ec414c8
+--- /dev/null
++++ b/t/t-dehydrate.sh
+@@ -0,0 +1,110 @@
++#!/usr/bin/env bash
++
++. "$(dirname "$0")/testlib.sh"
++
++begin_test "dehydrate"
++(
++  set -e
++
++  reponame="$(basename "$0" ".sh")"
++  setup_remote_repo "$reponame"
++  clone_repo "$reponame" repo
++
++  git lfs track "*.dat"
++
++  contents_a="file a contents"
++  contents_b="file b contents"
++  oid_a=$(calc_oid "$contents_a")
++  oid_b=$(calc_oid "$contents_b")
++  mkdir -p folder
++  printf "%s" "$contents_a" > a.dat
++  printf "%s" "$contents_b" > folder/b.dat
++  printf "%s" "modified later" > m.dat
++  git add .gitattributes a.dat folder/b.dat m.dat
++  git commit -m "add files"
++  git push origin main
++
++  printf "%s" "local change" > m.dat
++
++  git lfs dehydrate 2>&1 | tee dehydrate.log
++  grep 'Skipping "m.dat": it has local changes' dehydrate.log
++  grep "Dehydrated 2 files" dehydrate.log
++  grep "version https://git-lfs.github.com/spec/v1" a.dat
++  grep "oid sha256:$oid_a" a.dat
++  grep "oid sha256:$oid_b" folder/b.dat
++  [ "local change" = "$(cat m.dat)" ]
++  assert_clean_worktree_with_exceptions "m\.dat"
++  assert_local_object "$oid_a" 15
++  assert_local_object "$oid_b" 15
++
++  echo "dehydrating again changes nothing"
++  git lfs dehydrate 2>&1 | tee dehydrate.log
++  grep "Dehydrated 0 files" dehydrate.log
++
++  echo "checkout brings the content back"
++  git lfs checkout
++  [ "$contents_a" = "$(cat a.dat)" ]
++  [ "$contents_b" = "$(cat folder/b.dat)" ]
++
++  echo "--drop-objects removes only the named file's object"
++  git lfs dehydrate --drop-objects a.dat 2>&1 | tee dehydrate.log
++  grep "Removed 1 local objects" dehydrate.log
++  refute_local_object "$oid_a"
++  assert_local_object "$oid_b" 15
++  [ "$contents_b" = "$(cat folder/b.dat)" ]
++
++  git lfs pull
++  [ "$contents_a" = "$(cat a.dat)" ]
++)
++end_test
++
++begin_test "dehydrate --drop-objects refuses when HEAD is not pushed"
++(
++  set -e
++
++  reponame="dehydrate-unpushed"
++  setup_remote_repo "$reponame"
++  clone_repo "$reponame" repo-unpushed
++
++  git lfs track "*.dat"
++  contents="not pushed"
++  oid=$(calc_oid "$contents")
++  printf "%s" "$contents" > a.dat
++  git add .gitattributes a.dat
++  git commit -m "add a.dat"
++
++  set +e
++  git lfs dehydrate --drop-objects >dehydrate.log 2>&1
++  res=$?
++  set -e
++  cat dehydrate.log
++  [ "$res" -ne 0 ]
++  grep "HEAD is not on the remote" dehydrate.log
++  [ "$contents" = "$(cat a.dat)" ]
++  assert_local_object "$oid" 10
++)
++end_test
++
++begin_test "dehydrate --dry-run"
++(
++  set -e
++
++  reponame="dehydrate-dry-run"
++  setup_remote_repo "$reponame"
++  clone_repo "$reponame" repo-dry-run
++
++  git lfs track "*.dat"
++  contents="dry run"
++  oid=$(calc_oid "$contents")
++  printf "%s" "$contents" > a.dat
++  git add .gitattributes a.dat
++  git commit -m "add a.dat"
++  git push origin main
++
++  git lfs dehydrate --dry-run --drop-objects 2>&1 | tee dehydrate.log
++  grep 'Would dehydrate "a.dat"' dehydrate.log
++  grep "Would remove 1 local objects" dehydrate.log
++  [ "$contents" = "$(cat a.dat)" ]
++  assert_local_object "$oid" 7
++)
++end_test

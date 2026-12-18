@@ -1,0 +1,98 @@
+{
+  "apexMod": 2,
+  "minEngine": "0.1.0",
+  "madeWith": "0.4.0-rc.6",
+  "id": "dehydrate",
+  "title": "git lfs dehydrate [--drop-objects] [<path>...]: turn checked-out LFS files…",
+  "app": "git-lfs/git-lfs",
+  "upstream": "https://github.com/git-lfs/git-lfs",
+  "base": {
+    "ref": "v3.8.1",
+    "sha": "a662a6dbfedf706cfa9fc7a5b7bcc7ba2e2c8a65"
+  },
+  "requires": [],
+  "checks": [
+    {
+      "name": "dehydrate",
+      "run": "python3 \"$MODJOLT_CHECKS/dehydrate.py\" dehydrate"
+    },
+    {
+      "name": "stock-unchanged",
+      "run": "python3 \"$MODJOLT_CHECKS/dehydrate.py\" stock"
+    }
+  ],
+  "files": [
+    "commands/command_dehydrate.go",
+    "docs/man/git-lfs-dehydrate.adoc",
+    "docs/man/git-lfs.adoc",
+    "t/t-dehydrate.sh"
+  ],
+  "guards": [
+    "stock-unchanged"
+  ],
+  "evidence": {
+    "state": "verified",
+    "proven": [
+      "dehydrate"
+    ],
+    "guards": [
+      "stock-unchanged"
+    ],
+    "on": {
+      "version": "v3.8.1",
+      "commit": "a662a6dbfedf706cfa9fc7a5b7bcc7ba2e2c8a65",
+      "os": "darwin-arm64",
+      "osVersion": "27.3",
+      "date": "2026-12-18"
+    },
+    "record": {
+      "status": "verified",
+      "state": "verified",
+      "ref": "v3.8.1",
+      "commit": "a662a6dbfedf706cfa9fc7a5b7bcc7ba2e2c8a65",
+      "content": "6aa4495576e533ab7e4c0dcc013623e4a9a9fdcc483729b94233a34769db9bdf",
+      "refKind": "tag",
+      "env": {
+        "os": "darwin",
+        "arch": "arm64",
+        "where": "host",
+        "osVersion": "27.3"
+      },
+      "checks": [
+        {
+          "name": "dehydrate",
+          "role": "proof",
+          "result": "pass"
+        },
+        {
+          "name": "stock-unchanged",
+          "role": "guard",
+          "result": "pass"
+        }
+      ],
+      "date": "2026-12-18",
+      "exact": true
+    }
+  },
+  "setup": {
+    "install": "go mod download",
+    "test": "go test ./...",
+    "build": "go build -o \"$MODJOLT_BUILD/git-lfs\" .",
+    "hints": [
+      "checks should run the built program from \"$MODJOLT_BUILD/<name>\" instead of building it themselves"
+    ],
+    "run": "{copy}/.apex/build/git-lfs"
+  },
+  "hash": "6aa4495576e533ab7e4c0dcc013623e4a9a9fdcc483729b94233a34769db9bdf",
+  "listing": {
+    "description": "git lfs dehydrate [--drop-objects] [<path>...]: turn checked-out LFS files…, for git-lfs/git-lfs v3.8.1. Community mod. Not reviewed by ModJolt. Runs on macOS. Linux not recorded.",
+    "topics": [
+      "vibe-modding",
+      "modjolt-mod",
+      "git-lfs-mod",
+      "git-lfs",
+      "go",
+      "cli"
+    ]
+  }
+}

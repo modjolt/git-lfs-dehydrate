@@ -1,0 +1,1 @@
+git lfs dehydrate [--drop-objects] [<path>...]: turn checked-out LFS files back into pointer files to free disk space (the opposite of git lfs checkout), skipping modified files and keeping git status clean; --drop-objects also removes their local copies in .git/lfs/objects, but only when HEAD is on the remote, never objects of unpushed commits or stashes
