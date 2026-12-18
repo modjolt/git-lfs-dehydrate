@@ -1,0 +1,89 @@
+# Builds the downloads from Git LFS's source and the patch in this repository, runs Git LFS's own tests for the
+# changed area (Go and shell) and the mod's checks, tries each download on its own system, and only then makes
+# the release. Started by a tag, or by hand to build and try without a release.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  LFS_SHA: a662a6dbfedf706cfa9fc7a5b7bcc7ba2e2c8a65 # v3.8.1
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: mod, persist-credentials: false }
+      - name: Get Git LFS's source, v3.8.1, by commit
+        run: |
+          git init -q app
+          git -C app fetch -q --depth 1 https://github.com/git-lfs/git-lfs.git "$LFS_SHA"
+          git -C app checkout -q FETCH_HEAD
+          test "$(git -C app rev-parse HEAD)" = "$LFS_SHA"
+      - run: git -C app apply "$PWD/mod/dehydrate/patch.diff"
+      - name: Mark the version
+        run: |
+          sed -i 's/^\tVersion = "3.8.1"$/\tVersion = "3.8.1-modjolt.1"/' app/config/version.go
+          grep -q '"3.8.1-modjolt.1"' app/config/version.go
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: app/go.mod, cache: false }
+      - name: Git LFS's own tests where the mod changes code
+        working-directory: app
+        run: |
+          git config --global user.name ci && git config --global user.email ci@example.com
+          go generate ./commands ./tr
+          go test ./commands/...
+          make bin/git-lfs
+          make -C t t-dehydrate.sh t-checkout.sh t-prune.sh t-completion.sh
+      - name: Build
+        working-directory: app
+        run: |
+          mkdir ../dist
+          for t in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
+            IFS=/ read -r os arch <<< "$t"
+            name=git-lfs-dehydrate_${os}_${arch}
+            rm -rf out && mkdir -p out/git-lfs
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -o out/git-lfs/git-lfs -ldflags "-s -w -X github.com/git-lfs/git-lfs/v3/config.GitCommit=${LFS_SHA:0:8}" .
+            cp LICENSE.md out/git-lfs/
+            tar -C out -czf ../dist/$name.tar.gz git-lfs
+          done
+          cd ../dist && sha256sum * | tee SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.ref_type == 'tag'
+        with: { subject-path: 'dist/git-lfs-dehydrate_*' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: dist, path: dist }
+  try:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: dist, path: dist }
+      - run: bash build/try.sh dist
+  release:
+    if: github.ref_type == 'tag'
+    needs: try
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: dist, path: dist }
+      - run: gh release create "$TAG" dist/* --verify-tag --title "Git LFS 3.8.1 with git lfs dehydrate" --notes-file build/release-notes.md
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
