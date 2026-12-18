@@ -9,6 +9,14 @@
 
 Free the disk space your LFS files take, without breaking the repository: `git lfs dehydrate` turns checked-out LFS files back into their small pointer files, the opposite of `git lfs checkout`. Add `--drop-objects` and the copies in `.git/lfs` go too, once the commit is on the remote. `git status` stays clean, files with local changes are never touched, and `git lfs pull` brings everything back. For [Git LFS](https://github.com/git-lfs/git-lfs) 3.8.1.
 
+**Get it.** One `git-lfs` binary: put it on your PATH ahead of the one you have, or replace it. It reads and writes the same repositories and pointer files as stock Git LFS. On Linux x64:
+
+```bash
+curl -fsSL https://github.com/modjolt/git-lfs-dehydrate/releases/download/v1/git-lfs-dehydrate_linux_amd64.tar.gz | tar xz && ./git-lfs/git-lfs version
+```
+
+[All downloads](https://github.com/modjolt/git-lfs-dehydrate/releases/latest): Linux x64 and ARM64, macOS Apple silicon and Intel.
+
 **Asked for in** [git-lfs #1189](https://github.com/git-lfs/git-lfs/issues/1189).
 
 ## Install
