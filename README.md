@@ -3,7 +3,7 @@
 <!-- modjolt:generated start -->
 <img src="images/modjolt-mark.png" alt="ModJolt" width="160">
 
-**Official ModJolt mod.** Not endorsed by Git LFS's maintainers.
+**Official [ModJolt](https://github.com/modjolt/modjolt) mod.** ModJolt: you describe the feature you want in an app, Claude Code builds it, and ModJolt keeps it working when the app updates. Not endorsed by Git LFS's maintainers.
 
 ![A terminal: assets and .git/lfs take 172M each; git lfs dehydrate --drop-objects 'assets/**' dehydrates 3 files and removes 3 local objects; then assets takes 12K and .git/lfs 0B, git status shows only the edited main.c, and git lfs pull brings assets back to 172M](images/dehydrate.png)
 
