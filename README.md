@@ -53,7 +53,7 @@ Limits: like `git lfs prune` without `--verify-remote`, `--drop-objects` trusts 
 | macOS | Native. | 2026-12-18, on a Mac. Code: Git LFS v3.8.1, mod tree `795bd2b3138d825f9a5f99990fe269b6e2ac0998`. Evidence: `dehydrate/images/dehydrate.png` in that tree. Checks: `dehydrate` and `stock-unchanged`. |
 | Linux | The app can run on Linux. | Not recorded. |
 
-Needs Go 1.25 or newer. The checks need Python 3.8 or newer and Git.
+Needs Go 1.25 or newer. The checks need Python 3.8 or newer and Git. The download at the top needs neither Go nor ModJolt.
 
 ## Licence
 
